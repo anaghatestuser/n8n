@@ -91,6 +91,11 @@ export class AuthService {
 			`${prefix}/${restEndpoint}/oauth1-credential/callback`,
 			`${prefix}/${restEndpoint}/oauth2-credential/callback`,
 
+			// The dynamic-credential authorize link is a top-level browser navigation
+			// (link click / redirect), so it can't carry the browser-id header. The
+			// GET method guard below keeps this GET-only; POST authorize is unaffected.
+			`/${restEndpoint}/credentials/:id/authorize`,
+
 			// Skip browser ID check for type files
 			`${prefix}/types/nodes.json`,
 			`${prefix}/types/credentials.json`,
