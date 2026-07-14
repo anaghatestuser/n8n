@@ -5,9 +5,17 @@ import { reap, type ExpiredLeaseRow, type ReaperTaskStore } from '../reap';
 
 const expiredTask = (overrides: Partial<ExpiredLeaseRow> = {}): ExpiredLeaseRow => ({
 	id: '1',
+	jobId: 1,
+	taskType: 'test',
+	payload: {},
+	scheduledFor: new Date('2026-01-01T00:00:00.000Z'),
+	runAt: new Date('2026-01-01T00:00:00.000Z'),
+	status: 'running',
 	attempts: 0,
 	maxAttempts: 3,
 	leaseEpoch: 1,
+	// Pre-dispatch by default; post-dispatch tests set a concrete `dispatchedAt`.
+	dispatchedAt: null,
 	...overrides,
 });
 
@@ -15,11 +23,14 @@ const setup = () => {
 	const store = mock<ReaperTaskStore>();
 	const onRowError = vi.fn();
 	const onDeadLetter = vi.fn();
+	const onCompletedAfterDispatch = vi.fn();
 	// Guarded updates report one row changed unless a test overrides them.
 	store.reclaimExpired.mockResolvedValue(1);
 	store.deadLetterExpired.mockResolvedValue(1);
-	const run = async () => await reap(store, { batchSize: 100 }, { onRowError, onDeadLetter });
-	return { store, onRowError, onDeadLetter, run };
+	store.completeExpired.mockResolvedValue(1);
+	const run = async () =>
+		await reap(store, { batchSize: 100 }, { onRowError, onDeadLetter, onCompletedAfterDispatch });
+	return { store, onRowError, onDeadLetter, onCompletedAfterDispatch, run };
 };
 
 describe('reap', () => {
@@ -81,6 +92,122 @@ describe('reap', () => {
 		expect(result).toEqual({ reclaimed: 0, deadLettered: 1 });
 		// The terminal failure is reported with the lost attempt already counted.
 		expect(onDeadLetter).toHaveBeenCalledWith({ taskId: task.id, attempts: 1, maxAttempts: 1 });
+	});
+
+	it('salvages a pre-dispatch occurrence it dead-letters, dispatching it once', async () => {
+		const { store, onDeadLetter } = setup();
+		const dispatch = vi.fn().mockResolvedValue(undefined);
+		const task = expiredTask({ attempts: 0, maxAttempts: 1, dispatchedAt: null });
+		store.findExpiredLeases.mockResolvedValue([task]);
+
+		const result = await reap(store, { batchSize: 100 }, { onDeadLetter }, dispatch);
+
+		// The occurrence's effect never happened, so it is dispatched once before giving up.
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		expect(dispatch).toHaveBeenCalledWith(task);
+		expect(store.deadLetterExpired).toHaveBeenCalledOnce();
+		expect(store.completeExpired).not.toHaveBeenCalled();
+		expect(result).toEqual({ reclaimed: 0, deadLettered: 1 });
+	});
+
+	it('salvages before the terminal write, so a crash cannot strand a never-dispatched effect', async () => {
+		const { store } = setup();
+		const dispatch = vi.fn().mockResolvedValue(undefined);
+		store.findExpiredLeases.mockResolvedValue([
+			expiredTask({ attempts: 0, maxAttempts: 1, dispatchedAt: null }),
+		]);
+
+		await reap(store, { batchSize: 100 }, {}, dispatch);
+
+		// The effect is handed off before the row goes terminal: dead-lettering first
+		// would leave a `failed` row no reaper sweeps again if a crash hit the gap.
+		expect(dispatch).toHaveBeenCalledOnce();
+		expect(store.deadLetterExpired).toHaveBeenCalledOnce();
+		expect(dispatch.mock.invocationCallOrder[0]).toBeLessThan(
+			store.deadLetterExpired.mock.invocationCallOrder[0],
+		);
+	});
+
+	it('salvages even when the dead-letter loses its race, leaving the duplicate to the dedup index', async () => {
+		const { store } = setup();
+		const dispatch = vi.fn().mockResolvedValue(undefined);
+		store.deadLetterExpired.mockResolvedValue(0); // another actor decided the row first
+		store.findExpiredLeases.mockResolvedValue([
+			expiredTask({ attempts: 0, maxAttempts: 1, dispatchedAt: null }),
+		]);
+
+		const result = await reap(store, { batchSize: 100 }, {}, dispatch);
+
+		// Salvage is ungated: concurrent reapers may both dispatch, and the unique
+		// deduplicationKey index suppresses the duplicate effect. The lost terminal
+		// race is a benign no-op: not counted, nothing to report.
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		expect(result).toEqual({ reclaimed: 0, deadLettered: 0 });
+	});
+
+	it('still dead-letters and reports the error when the final salvage dispatch throws', async () => {
+		const { store } = setup();
+		const onSalvageError = vi.fn();
+		const failure = new Error('handler down');
+		const dispatch = vi.fn().mockRejectedValue(failure);
+		const task = expiredTask({ attempts: 0, maxAttempts: 1, dispatchedAt: null });
+		store.findExpiredLeases.mockResolvedValue([task]);
+
+		const result = await reap(store, { batchSize: 100 }, { onSalvageError }, dispatch);
+
+		// The occurrence exhausted its attempts and its final salvage failed: a genuine
+		// terminal failure, recorded only after the effect was attempted, and reported.
+		expect(onSalvageError).toHaveBeenCalledWith(task.id, failure);
+		expect(store.deadLetterExpired).toHaveBeenCalledOnce();
+		expect(result).toEqual({ reclaimed: 0, deadLettered: 1 });
+	});
+
+	it('completes a post-dispatch expired lease as succeeded instead of failing it', async () => {
+		const { store, onCompletedAfterDispatch, onDeadLetter } = setup();
+		const dispatch = vi.fn().mockResolvedValue(undefined);
+		// dispatchedAt set: the effect already happened before the lease lapsed.
+		const task = expiredTask({ attempts: 0, maxAttempts: 1, dispatchedAt: new Date() });
+		store.findExpiredLeases.mockResolvedValue([task]);
+
+		const result = await reap(
+			store,
+			{ batchSize: 100 },
+			{ onCompletedAfterDispatch, onDeadLetter },
+			dispatch,
+		);
+
+		expect(store.completeExpired).toHaveBeenCalledWith({
+			id: task.id,
+			claimedEpoch: task.leaseEpoch,
+		});
+		expect(store.deadLetterExpired).not.toHaveBeenCalled();
+		// Not re-dispatched: the effect must not happen twice.
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(onDeadLetter).not.toHaveBeenCalled();
+		expect(onCompletedAfterDispatch).toHaveBeenCalledWith({ taskId: task.id });
+		// A success, not a failure: reported via the hook, not counted as dead-lettered.
+		expect(result).toEqual({ reclaimed: 0, deadLettered: 0 });
+	});
+
+	it('completes a post-dispatch expired lease even with attempts left, never reclaiming it', async () => {
+		const { store, onCompletedAfterDispatch } = setup();
+		const dispatch = vi.fn().mockResolvedValue(undefined);
+		// Dispatched (the effect happened) but not on its last attempt: the effect
+		// boundary, not the attempt count, decides. It is completed, not reclaimed for a
+		// re-run that would fire the effect a second time.
+		const task = expiredTask({ attempts: 0, maxAttempts: 3, dispatchedAt: new Date() });
+		store.findExpiredLeases.mockResolvedValue([task]);
+
+		const result = await reap(store, { batchSize: 100 }, { onCompletedAfterDispatch }, dispatch);
+
+		expect(store.completeExpired).toHaveBeenCalledWith({
+			id: task.id,
+			claimedEpoch: task.leaseEpoch,
+		});
+		expect(store.reclaimExpired).not.toHaveBeenCalled();
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(onCompletedAfterDispatch).toHaveBeenCalledWith({ taskId: task.id });
+		expect(result).toEqual({ reclaimed: 0, deadLettered: 0 });
 	});
 
 	it('dead-letters when the next attempt reaches maxAttempts', async () => {
@@ -208,7 +335,7 @@ describe('reap', () => {
 			return await Promise.resolve(1);
 		});
 
-		const result = await reap(store, { batchSize: 100 }, {}, controller.signal);
+		const result = await reap(store, { batchSize: 100 }, {}, undefined, controller.signal);
 
 		expect(result).toEqual({ reclaimed: 1, deadLettered: 0 });
 		expect(store.reclaimExpired).toHaveBeenCalledTimes(1);
@@ -220,7 +347,7 @@ describe('reap', () => {
 		controller.abort();
 		store.findExpiredLeases.mockResolvedValue([expiredTask()]);
 
-		const result = await reap(store, { batchSize: 100 }, {}, controller.signal);
+		const result = await reap(store, { batchSize: 100 }, {}, undefined, controller.signal);
 
 		expect(result).toEqual({ reclaimed: 0, deadLettered: 0 });
 		expect(store.reclaimExpired).not.toHaveBeenCalled();
