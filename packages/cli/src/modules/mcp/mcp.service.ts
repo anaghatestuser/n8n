@@ -35,6 +35,7 @@ import { createSearchExecutionsTool } from './tools/search-executions.tool';
 import { createWorkflowDetailsTool } from './tools/get-workflow-details.tool';
 import { createGetWorkflowHistoryTool } from './tools/get-workflow-history.tool';
 import { createGetWorkflowVersionTool } from './tools/get-workflow-version.tool';
+import { createListN8nConnectServicesTool } from './tools/list-n8n-connect-services.tool';
 import { createListCredentialsTool } from './tools/list-credentials.tool';
 import { createListTagsTool } from './tools/list-tags.tool';
 import { createPublishWorkflowTool } from './tools/publish-workflow.tool';
@@ -64,6 +65,7 @@ import { CredentialsService } from '@/credentials/credentials.service';
 import { DataTableProxyService } from '@/modules/data-table/data-table-proxy.service';
 import { NodeTypes } from '@/node-types';
 import { PostHogClient } from '@/posthog';
+import { AiGatewayService } from '@/services/ai-gateway.service';
 import { NodeResourceExplorerService } from '@/services/node-resource-explorer.service';
 import { ProjectService } from '@/services/project.service.ee';
 import { RoleService } from '@/services/role.service';
@@ -142,6 +144,7 @@ export class McpService {
 		private readonly workflowsConfig: WorkflowsConfig,
 		private readonly workflowPublishedDataService: WorkflowPublishedDataService,
 		private readonly subworkflowPolicyChecker: SubworkflowPolicyChecker,
+		private readonly aiGatewayService: AiGatewayService,
 	) {}
 
 	async resolveMcpAppsVariant(user: User): Promise<McpAppsResolution> {
@@ -205,13 +208,16 @@ export class McpService {
 	async getServer(user: User, mcpAppsEnabled: boolean, clientInfo?: McpClientInfo) {
 		const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
 		const builderEnabled = this.globalConfig.endpoints.mcpBuilderEnabled;
+		const n8nConnectAvailable = builderEnabled
+			? (await this.aiGatewayService.isAvailable()).available
+			: false;
 		const server = new McpServer(
 			{
 				name: 'n8n MCP Server',
 				version: builderEnabled ? '1.1.0' : '1.0.0',
 			},
 			{
-				instructions: getMcpInstructions(builderEnabled),
+				instructions: getMcpInstructions(builderEnabled, n8nConnectAvailable),
 			},
 		);
 
@@ -361,11 +367,24 @@ export class McpService {
 			user,
 			this.credentialsService,
 			this.telemetry,
+			this.aiGatewayService,
+		);
+
+		const listN8nConnectServicesTool = createListN8nConnectServicesTool(
+			user,
+			this.aiGatewayService,
+			this.telemetry,
 		);
 		server.registerTool(
 			listCredentialsTool.name,
 			listCredentialsTool.config,
 			listCredentialsTool.handler,
+		);
+
+		server.registerTool(
+			listN8nConnectServicesTool.name,
+			listN8nConnectServicesTool.config,
+			listN8nConnectServicesTool.handler,
 		);
 
 		if (!this.globalConfig.tags.disabled) {
@@ -454,6 +473,7 @@ export class McpService {
 			user,
 			this.nodeCatalogService,
 			this.telemetry,
+			this.aiGatewayService,
 		);
 		server.registerTool(searchNodesTool.name, searchNodesTool.config, searchNodesTool.handler);
 
@@ -461,6 +481,7 @@ export class McpService {
 			user,
 			this.nodeCatalogService,
 			this.telemetry,
+			this.aiGatewayService,
 		);
 		server.registerTool(getNodeTypesTool.name, getNodeTypesTool.config, getNodeTypesTool.handler);
 
@@ -498,6 +519,7 @@ export class McpService {
 			this.credentialsService,
 			this.projectRepository,
 			dataTableOps,
+			this.aiGatewayService,
 		);
 
 		if (mcpAppsEnabled) {
@@ -578,6 +600,7 @@ export class McpService {
 			this.globalConfig,
 			this.subworkflowPolicyChecker,
 			this.workflowPublishedDataService,
+			this.aiGatewayService,
 		);
 		server.registerTool(updateTool.name, updateTool.config, updateTool.handler);
 
