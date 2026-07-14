@@ -1,5 +1,6 @@
 import type {
 	InstanceAiEnsureThreadResponse,
+	InstanceAiEvent,
 	InstanceAiRichMessagesResponse,
 	InstanceAiThreadInfo,
 	InstanceAiThreadListResponse,
@@ -12,6 +13,7 @@ import { GlobalConfig } from '@n8n/config';
 import type { InstanceAiConfig } from '@n8n/config';
 import { Service } from '@n8n/di';
 import {
+	buildAgentTreeFromEvents,
 	createSubAgentResourceIdPrefix,
 	patchThread,
 	type AgentDbMessage,
@@ -31,6 +33,7 @@ import {
 	parseStoredMessages,
 } from './message-parser';
 import { InstanceAiCheckpointRepository } from './repositories/instance-ai-checkpoint.repository';
+import { InstanceAiEventLogRepository } from './repositories/instance-ai-event-log.repository';
 import { InstanceAiPendingConfirmationRepository } from './repositories/instance-ai-pending-confirmation.repository';
 import { TypeORMAgentMemory } from './storage/typeorm-agent-memory';
 
@@ -87,6 +90,80 @@ function mergeMessagesById(stored: AgentDbMessage[], extras: AgentDbMessage[]): 
 	return [...byId.values()].sort((a, b) => messageCreatedAtMs(a) - messageCreatedAtMs(b));
 }
 
+type LogRun = { events: InstanceAiEvent[]; messageGroupId?: string; lastAt: Date };
+
+/** Group a thread's log rows (already in seq order) by run: the run's events,
+ *  its message group (from run-start), and its last-write time (mimics the
+ *  snapshot row's write-at-run-end timestamp, which the parser aligns
+ *  messages by). */
+function indexLogRuns(
+	rows: Array<{ runId: string; createdAt: Date; event: InstanceAiEvent }>,
+): Map<string, LogRun> {
+	const runs = new Map<string, LogRun>();
+	for (const row of rows) {
+		if (!row.runId) continue;
+		let run = runs.get(row.runId);
+		if (!run) {
+			run = { events: [], lastAt: row.createdAt };
+			runs.set(row.runId, run);
+		}
+		run.events.push(row.event);
+		run.lastAt = row.createdAt;
+		if (row.event.type === 'run-start') {
+			const groupId = row.event.payload.messageGroupId;
+			if (typeof groupId === 'string' && groupId) run.messageGroupId = groupId;
+		}
+	}
+	return runs;
+}
+
+/** Snapshot-shaped entries derived from the log, grouped the way the snapshot
+ *  writer groups its rows: by run-start messageGroupId, else one entry per
+ *  run. The parser pairs these to assistant messages positionally, so the
+ *  entry's createdAt is the run's last fact time (≈ the write-at-run-end
+ *  timestamp a stored snapshot would carry). */
+function buildLogDerivedSnapshots(
+	runs: Map<string, LogRun>,
+	skipRunIds: Set<string>,
+): AgentTreeSnapshot[] {
+	type Group = {
+		runIds: string[];
+		events: InstanceAiEvent[];
+		messageGroupId?: string;
+		lastAt: Date;
+	};
+	const groups = new Map<string, Group>();
+	for (const [runId, run] of runs) {
+		if (skipRunIds.has(runId)) continue;
+		const key = run.messageGroupId ?? runId;
+		let group = groups.get(key);
+		if (!group) {
+			group = { runIds: [], events: [], messageGroupId: run.messageGroupId, lastAt: run.lastAt };
+			groups.set(key, group);
+		}
+		group.runIds.push(runId);
+		group.events.push(...run.events);
+		if (run.lastAt > group.lastAt) group.lastAt = run.lastAt;
+	}
+
+	const entries: AgentTreeSnapshot[] = [];
+	for (const group of groups.values()) {
+		// Nothing renderable beyond the run lifecycle — skip, matching today's
+		// behavior of not surfacing empty orphan cards.
+		const hasContent = group.events.some((e) => e.type !== 'run-start' && e.type !== 'run-finish');
+		if (!hasContent) continue;
+		entries.push({
+			tree: buildAgentTreeFromEvents(group.events),
+			runId: group.runIds[group.runIds.length - 1],
+			messageGroupId: group.messageGroupId,
+			runIds: group.runIds,
+			createdAt: group.lastAt,
+			updatedAt: group.lastAt,
+		});
+	}
+	return entries;
+}
+
 @Service()
 export class InstanceAiMemoryService {
 	private readonly instanceAiConfig: InstanceAiConfig;
@@ -98,6 +175,7 @@ export class InstanceAiMemoryService {
 		private readonly dbSnapshotStorage: DbSnapshotStorage,
 		private readonly checkpointRepository: InstanceAiCheckpointRepository,
 		private readonly pendingConfirmationRepository: InstanceAiPendingConfirmationRepository,
+		private readonly eventLogRepository: InstanceAiEventLogRepository,
 		private readonly durableLogMetrics: DurableLogMetrics,
 	) {
 		this.instanceAiConfig = globalConfig.instanceAi;
@@ -237,6 +315,13 @@ export class InstanceAiMemoryService {
 			snapshots = snapshots.filter((s) => !excluded.has(s.runId));
 		}
 
+		// Durable-log flag (fold-on-read): history trees derive from the event
+		// log; the stored snapshots above only serve as the pre-log/failure
+		// fallback (they remain the flag-off and rollback path).
+		if (this.instanceAiConfig.durableLog) {
+			snapshots = await this.foldSnapshotsFromLog(threadId, snapshots, options?.excludeRunIds);
+		}
+
 		// Surface the in-flight messages from any suspended checkpoint. The
 		// user's prompt is persisted to memory on receipt, but the intermediate
 		// assistant responses and pending tool-call from a turn suspended at HITL
@@ -256,6 +341,42 @@ export class InstanceAiMemoryService {
 
 		const projectId = await this.agentMemory.getThreadProjectId(threadId);
 		return { threadId, projectId: projectId ?? undefined, messages };
+	}
+
+	/**
+	 * Durable-log fold-on-read: with the flag on, history agent trees derive
+	 * from the event log. Stored snapshot rows keep being written (they are the
+	 * flag-off and rollback path) but are not read here; they only serve as the
+	 * fallback when the thread has no log rows or the read fails/derives
+	 * nothing.
+	 */
+	private async foldSnapshotsFromLog(
+		threadId: string,
+		storedSnapshots: AgentTreeSnapshot[],
+		excludeRunIds?: string[],
+	): Promise<AgentTreeSnapshot[]> {
+		const start = Date.now();
+		let rows;
+		try {
+			rows = await this.eventLogRepository.getForThread(threadId);
+		} catch (error) {
+			this.logger.warn('Failed to read Instance AI event log for history', {
+				threadId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return storedSnapshots;
+		}
+		// Pre-log thread (instance ran before the flag): stored snapshots still
+		// render. Production flips the flag together with the backfill migration
+		// (INS-851), so this branch is a dev-instance safety, not a design.
+		if (rows.length === 0) return storedSnapshots;
+
+		const entries = buildLogDerivedSnapshots(indexLogRuns(rows), new Set(excludeRunIds ?? []));
+		if (entries.length === 0) return storedSnapshots;
+		entries.sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0));
+
+		this.durableLogMetrics.recordFoldRead(Date.now() - start, entries.length);
+		return entries;
 	}
 
 	/** Cross-check every confirmation card against `instance_ai_pending_confirmations`
