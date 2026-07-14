@@ -31,6 +31,11 @@ body[data-theme='dark'] {
 		box-sizing: border-box;
 	}
 
+	// First rendered block carries no top margin; container padding supplies the gap.
+	> * > :first-child {
+		margin-top: 0;
+	}
+
 	p,
 	li {
 		font-size: inherit;
@@ -48,6 +53,11 @@ body[data-theme='dark'] {
 
 	li {
 		margin: 0;
+	}
+
+	// Sticky notes keep tighter paragraph spacing than the default markdown rhythm.
+	&--sticky p {
+		margin: var(--markdown--spacing) 0;
 	}
 
 	h1,
