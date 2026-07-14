@@ -80,9 +80,9 @@ export class MyNode implements INodeType {
 		group: ['transform'],
 		version: 1,
 		description: 'Adds "myString" on all items to defined value.',
+		iconColor: 'crimson',
 		defaults: {
 			name: 'My Node',
-			color: '#772244',
 		},
 		inputs: ['main'],
 		outputs: ['main'],
