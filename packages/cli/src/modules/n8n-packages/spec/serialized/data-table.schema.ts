@@ -1,9 +1,14 @@
-import { dataTableColumnTypeSchema } from '@n8n/api-types';
+import {
+	dataTableColumnNameSchema,
+	dataTableColumnTypeSchema,
+	dataTableIdSchema,
+	dataTableNameSchema,
+} from '@n8n/api-types';
 import { z } from 'zod';
 
 export const serializedDataTableColumnSchema = z
 	.object({
-		name: z.string().min(1),
+		name: dataTableColumnNameSchema,
 		type: dataTableColumnTypeSchema,
 		index: z.number().int(),
 	})
@@ -11,8 +16,8 @@ export const serializedDataTableColumnSchema = z
 
 export const serializedDataTableSchema = z
 	.object({
-		id: z.string().min(1),
-		name: z.string().min(1),
+		id: dataTableIdSchema.min(1),
+		name: dataTableNameSchema,
 		columns: z.array(serializedDataTableColumnSchema),
 	})
 	.strict();
