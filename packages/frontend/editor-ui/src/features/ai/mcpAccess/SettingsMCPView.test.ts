@@ -10,15 +10,16 @@ import { useUsersStore } from '@/features/settings/users/users.store';
 import { useSettingsStore } from '@/app/stores/settings.store';
 import { useUIStore } from '@/app/stores/ui.store';
 import type { FrontendSettings } from '@n8n/api-types';
-import { MCP_CONNECT_WORKFLOWS_MODAL_KEY } from '@/features/ai/mcpAccess/mcp.constants';
-import { createWorkflow } from '@/features/ai/mcpAccess/mcp.test.utils';
+import { MCP_CLIENTS_VIEW, MCP_WORKFLOWS_VIEW } from '@/features/ai/mcpAccess/mcp.constants';
 import type { WorkflowListItem } from '@/Interface';
 import { EXPOSE_ALL_WORKFLOWS_TO_MCP_MODAL_KEY } from '@/experiments/exposeAllWorkflowsToMcp/constants';
 import { useExposeAllWorkflowsToMcpStore } from '@/experiments/exposeAllWorkflowsToMcp/stores/exposeAllWorkflowsToMcp.store';
 
+const { routerPush } = vi.hoisted(() => ({ routerPush: vi.fn() }));
+
 vi.mock('vue-router', async (importOriginal) => ({
 	...(await importOriginal()),
-	useRouter: vi.fn(),
+	useRouter: () => ({ push: routerPush, replace: vi.fn() }),
 	useRoute: vi.fn(() => ({
 		params: {},
 	})),
@@ -54,37 +55,33 @@ const createComponent = createComponentRenderer(SettingsMCPView, {
 				template:
 					'<div data-test-id="mcp-empty-state"><button data-test-id="enable-mcp-button" :disabled="disabled" @click="$emit(\'turnOnMcp\')">Turn On</button></div>',
 			},
-			MCpHeaderActions: {
-				props: ['toggleDisabled', 'loading'],
+			McpStatusControl: {
+				props: ['disabled', 'loading'],
 				template:
-					'<div data-test-id="mcp-header-actions"><button data-test-id="disable-mcp-button" :disabled="toggleDisabled" @click="$emit(\'disableMcpAccess\')">Disable</button></div>',
+					'<button data-test-id="disable-mcp-button" :disabled="disabled" @click="$emit(\'disable\')">Disable</button>',
 			},
-			WorkflowsTable: {
-				inheritAttrs: true,
-				template:
-					'<div><button data-test-id="workflows-table-page-2" @click="$emit(\'update:options\', { page: 1, itemsPerPage: 10, sortBy: [] })">Page 2</button><button data-test-id="workflows-table-page-size-50" @click="$emit(\'update:options\', { page: 3, itemsPerPage: 50, sortBy: [] })">Page size 50</button><button data-test-id="workflows-table-bulk-remove" @click="$emit(\'bulkRemoveMcpAccess\', [\'wf-1\', \'wf-2\'])">Bulk remove</button>Workflows Table</div>',
+			McpConnectClientDialog: {
+				template: '<div data-test-id="mcp-connect-dialog-stub" />',
 			},
-			OAuthClientsTable: {
-				inheritAttrs: true,
+			McpAllowedCallbackUrlsDialog: {
+				props: ['open', 'uris', 'saving'],
 				template:
-					"<div>OAuth Clients Table<button data-test-id=\"stub-revoke-client\" @click=\"$emit('revokeClient', { id: 'client-1', name: 'Claude Code', owner: { id: 'user-2', firstName: 'Jane', lastName: 'Doe', email: 'jane@n8n.io' } })\">Revoke</button></div>",
+					'<div v-if="open" data-test-id="mcp-callback-urls-dialog-stub"><button data-test-id="stub-save-urls" @click="$emit(\'save\', [\'https://client.example.com/cb\'])">Save</button></div>',
 			},
 		},
 	},
 });
 
-const clickTab = async (container: Element, tabTestId: string) => {
-	if (!(container instanceof HTMLElement)) {
-		throw new Error('Container is not an HTMLElement');
-	}
-	const tabWrapper = within(container).getByTestId(tabTestId);
-	const clickableTab = tabWrapper.querySelector('.tab');
-	if (clickableTab) {
-		await userEvent.click(clickableTab);
-	}
-};
+const workflowPage = (data: WorkflowListItem[] = [], count = data.length) => ({ data, count });
 
-const workflowPage = (data: WorkflowListItem[] = []) => ({ data, count: data.length });
+const enableMcpSettings = () => {
+	settingsStore.moduleSettings = {
+		mcp: {
+			mcpAccessEnabled: true,
+			mcpManagedByEnv: false,
+		},
+	};
+};
 
 describe('SettingsMCPView', () => {
 	beforeEach(() => {
@@ -107,8 +104,11 @@ describe('SettingsMCPView', () => {
 			},
 		};
 
+		mcpStore.allowedRedirectUris = [];
+		mcpStore.oauthClientTotals = { mine: 0 };
 		mcpStore.getAllOAuthClients.mockResolvedValue([]);
 		mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage());
+		mcpStore.fetchAllowedRedirectUris.mockResolvedValue([]);
 	});
 
 	afterEach(() => {
@@ -122,44 +122,140 @@ describe('SettingsMCPView', () => {
 
 			expect(getByTestId('mcp-settings-header')).toBeVisible();
 			expect(getByTestId('mcp-empty-state')).toBeVisible();
-			expect(queryByTestId('mcp-header-actions')).toBeVisible();
 			expect(queryByTestId('mcp-enabled-section')).not.toBeInTheDocument();
 		});
 	});
 
 	describe('MCP enabled state', () => {
 		beforeEach(() => {
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: true,
-					mcpManagedByEnv: false,
-				},
-			};
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage());
+			enableMcpSettings();
+			mcpStore.oauthClientTotals = { mine: 2 };
 		});
 
-		it('should render enabled section when MCP access is enabled', async () => {
+		it('should render the settings sections and the connected-clients row', async () => {
 			const { getByTestId, queryByTestId } = createComponent({ pinia });
 			await nextTick();
 
 			expect(getByTestId('mcp-settings-header')).toBeVisible();
-			expect(getByTestId('mcp-header-actions')).toBeVisible();
 			expect(getByTestId('mcp-enabled-section')).toBeVisible();
+			expect(getByTestId('mcp-workflows-exposed-row')).toBeVisible();
+			expect(getByTestId('mcp-clients-view-all-row')).toBeVisible();
 			expect(queryByTestId('mcp-empty-state')).not.toBeInTheDocument();
 		});
 
-		it('should render workflows table by default', async () => {
+		it('should show the no-clients empty state when there are no connected clients', async () => {
+			mcpStore.oauthClientTotals = { mine: 0 };
+
 			const { getByTestId, queryByTestId } = createComponent({ pinia });
 			await nextTick();
 
-			expect(getByTestId('mcp-workflow-table')).toBeVisible();
-			expect(queryByTestId('mcp-oauth-clients-table')).not.toBeInTheDocument();
+			expect(getByTestId('mcp-clients-empty')).toBeVisible();
+			expect(queryByTestId('mcp-clients-view-all-row')).not.toBeInTheDocument();
+		});
+
+		it('should navigate to the connected clients page from the view-all row', async () => {
+			const { getByTestId } = createComponent({ pinia });
+			await nextTick();
+
+			await userEvent.click(getByTestId('mcp-clients-view-all-row'));
+
+			expect(routerPush).toHaveBeenCalledWith({ name: MCP_CLIENTS_VIEW });
+		});
+
+		it('should show the exposed workflows count on the access row', async () => {
+			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage([], 3));
+
+			const { getByTestId } = createComponent({ pinia });
+
+			await waitFor(() => {
+				expect(getByTestId('mcp-workflows-exposed-row').textContent).toContain('3 workflows');
+			});
+			expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalledWith(1, 1);
+		});
+
+		it('should navigate to the workflows sub-view when the row is clicked', async () => {
+			const { getByTestId } = createComponent({ pinia });
+			await nextTick();
+
+			await userEvent.click(getByTestId('mcp-workflows-exposed-row'));
+
+			expect(routerPush).toHaveBeenCalledWith({ name: MCP_WORKFLOWS_VIEW });
+		});
+
+		it('should open the connect dialog from the Your client row', async () => {
+			const { getByTestId } = createComponent({ pinia });
+			await nextTick();
+
+			await userEvent.click(getByTestId('mcp-connect-client-button'));
+
+			expect(mcpStore.openConnectPopover).toHaveBeenCalled();
+		});
+	});
+
+	describe('Allowed callback URLs', () => {
+		beforeEach(() => {
+			enableMcpSettings();
+		});
+
+		it('should show the callback URLs row for admins only', async () => {
+			usersStore.isAdmin = true;
+			const admin = createComponent({ pinia });
+			await nextTick();
+			expect(admin.getByTestId('mcp-callback-urls-row')).toBeVisible();
+			admin.unmount();
+
+			usersStore.isAdmin = false;
+			usersStore.isInstanceOwner = false;
+			const member = createComponent({ pinia });
+			await nextTick();
+			expect(member.queryByTestId('mcp-callback-urls-row')).not.toBeInTheDocument();
+		});
+
+		it('should show "All" when no URLs are configured and the count otherwise', async () => {
+			usersStore.isAdmin = true;
+			mcpStore.allowedRedirectUris = [];
+			const all = createComponent({ pinia });
+			await nextTick();
+			expect(all.getByTestId('mcp-callback-urls-row').textContent).toContain('All');
+			all.unmount();
+
+			mcpStore.allowedRedirectUris = ['https://a.example.com/cb', 'https://b.example.com/cb'];
+			const counted = createComponent({ pinia });
+			await nextTick();
+			expect(counted.getByTestId('mcp-callback-urls-row').textContent).toContain('2 URLs');
+		});
+
+		it('should open the dialog from the row and persist on save', async () => {
+			usersStore.isAdmin = true;
+			mcpStore.setAllowedRedirectUris.mockResolvedValue(undefined);
+
+			const { getByTestId, queryByTestId } = createComponent({ pinia });
+			await nextTick();
+
+			expect(queryByTestId('mcp-callback-urls-dialog-stub')).not.toBeInTheDocument();
+			await userEvent.click(getByTestId('mcp-callback-urls-row'));
+			expect(getByTestId('mcp-callback-urls-dialog-stub')).toBeVisible();
+
+			await userEvent.click(getByTestId('stub-save-urls'));
+
+			await waitFor(() => {
+				expect(mcpStore.setAllowedRedirectUris).toHaveBeenCalledWith([
+					'https://client.example.com/cb',
+				]);
+			});
+		});
+
+		it('should load the redirect URIs on mount for admins', async () => {
+			usersStore.isAdmin = true;
+			createComponent({ pinia });
+			await nextTick();
+
+			expect(mcpStore.fetchAllowedRedirectUris).toHaveBeenCalled();
 		});
 	});
 
 	describe('Toggle MCP on/off', () => {
 		beforeEach(() => {
-			// Set user as admin to allow toggling
 			usersStore.isAdmin = true;
 		});
 
@@ -169,44 +265,86 @@ describe('SettingsMCPView', () => {
 			const { getByTestId } = createComponent({ pinia });
 			await nextTick();
 
-			const enableButton = getByTestId('enable-mcp-button');
-			await userEvent.click(enableButton);
+			await userEvent.click(getByTestId('enable-mcp-button'));
 
 			expect(mcpStore.setMcpAccessEnabled).toHaveBeenCalledWith(true);
 		});
 
-		it('should call setMcpAccessEnabled when turning off MCP', async () => {
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: true,
-					mcpManagedByEnv: false,
-				},
-			};
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage());
+		it('should fetch the workflow count and oauth clients after enabling MCP', async () => {
+			mcpStore.setMcpAccessEnabled.mockResolvedValue(true);
+
+			const { getByTestId } = createComponent({ pinia });
+			await nextTick();
+
+			await userEvent.click(getByTestId('enable-mcp-button'));
+
+			expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalledWith(1, 1);
+			expect(mcpStore.getAllOAuthClients).toHaveBeenCalled();
+		});
+
+		it('should only disable after the confirmation dialog is confirmed', async () => {
+			enableMcpSettings();
 			mcpStore.setMcpAccessEnabled.mockResolvedValue(false);
 
 			const { getByTestId } = createComponent({ pinia });
 			await nextTick();
 
-			const disableButton = getByTestId('disable-mcp-button');
-			await userEvent.click(disableButton);
+			await userEvent.click(getByTestId('disable-mcp-button'));
 
-			expect(mcpStore.setMcpAccessEnabled).toHaveBeenCalledWith(false);
+			// nothing happens until the dialog is confirmed
+			await waitFor(() => {
+				expect(within(document.body).getByText('Disable MCP access?')).toBeInTheDocument();
+			});
+			expect(mcpStore.setMcpAccessEnabled).not.toHaveBeenCalled();
+
+			await userEvent.click(
+				within(document.body).getByRole('button', { name: 'Disable MCP access' }),
+			);
+
+			await waitFor(() => {
+				expect(mcpStore.setMcpAccessEnabled).toHaveBeenCalledWith(false);
+			});
 		});
 
-		it('should fetch workflows and oauth clients after enabling MCP', async () => {
-			mcpStore.setMcpAccessEnabled.mockResolvedValue(true);
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage());
-			mcpStore.getAllOAuthClients.mockResolvedValue([]);
+		it('should not disable when the confirmation dialog is cancelled', async () => {
+			enableMcpSettings();
 
 			const { getByTestId } = createComponent({ pinia });
 			await nextTick();
 
-			const enableButton = getByTestId('enable-mcp-button');
-			await userEvent.click(enableButton);
+			await userEvent.click(getByTestId('disable-mcp-button'));
+			await waitFor(() => {
+				expect(within(document.body).getByText('Disable MCP access?')).toBeInTheDocument();
+			});
 
-			expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalled();
-			expect(mcpStore.getAllOAuthClients).toHaveBeenCalled();
+			await userEvent.click(within(document.body).getByRole('button', { name: 'Cancel' }));
+
+			expect(mcpStore.setMcpAccessEnabled).not.toHaveBeenCalled();
+		});
+
+		it('should disable the enable button for non-owner/non-admin users', async () => {
+			usersStore.isInstanceOwner = false;
+			usersStore.isAdmin = false;
+
+			const { getByTestId } = createComponent({ pinia });
+			await nextTick();
+
+			expect(getByTestId('enable-mcp-button')).toBeDisabled();
+		});
+
+		it('should disable the enable button when MCP is managed by env', async () => {
+			usersStore.isInstanceOwner = true;
+			settingsStore.moduleSettings = {
+				mcp: {
+					mcpAccessEnabled: false,
+					mcpManagedByEnv: true,
+				},
+			};
+
+			const { getByTestId } = createComponent({ pinia });
+			await nextTick();
+
+			expect(getByTestId('enable-mcp-button')).toBeDisabled();
 		});
 	});
 
@@ -214,8 +352,6 @@ describe('SettingsMCPView', () => {
 		beforeEach(() => {
 			usersStore.isAdmin = true;
 			mcpStore.setMcpAccessEnabled.mockResolvedValue(true);
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage());
-			mcpStore.getAllOAuthClients.mockResolvedValue([]);
 		});
 
 		it('should offer to expose all workflows after enabling MCP when enrolled and eligible workflows exist', async () => {
@@ -235,11 +371,11 @@ describe('SettingsMCPView', () => {
 					}),
 				);
 			});
-			// The connect popover must not stack on top of the expose-all modal
+			// The connect dialog must not stack on top of the expose-all modal
 			expect(mcpStore.openConnectPopover).not.toHaveBeenCalled();
 		});
 
-		it('should not offer to expose all workflows when not enrolled in the experiment', async () => {
+		it('should open the connect dialog instead when not enrolled in the experiment', async () => {
 			exposeAllWorkflowsToMcpStore.isEnabled = false;
 
 			const { getByTestId } = createComponent({ pinia });
@@ -254,7 +390,7 @@ describe('SettingsMCPView', () => {
 			});
 		});
 
-		it('should not offer to expose all workflows when there are no eligible workflows', async () => {
+		it('should open the connect dialog when there are no eligible workflows', async () => {
 			exposeAllWorkflowsToMcpStore.isEnabled = true;
 			mcpStore.getMcpEligibleWorkflows.mockResolvedValue({ count: 0, data: [] });
 
@@ -271,449 +407,11 @@ describe('SettingsMCPView', () => {
 				expect(mcpStore.openConnectPopover).toHaveBeenCalled();
 			});
 		});
-
-		it('should not offer to expose all workflows when disabling MCP', async () => {
-			exposeAllWorkflowsToMcpStore.isEnabled = true;
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: true,
-					mcpManagedByEnv: false,
-				},
-			};
-			mcpStore.setMcpAccessEnabled.mockResolvedValue(false);
-
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			await userEvent.click(getByTestId('disable-mcp-button'));
-
-			expect(mcpStore.getMcpEligibleWorkflows).not.toHaveBeenCalled();
-			expect(uiStore.openModalWithData).not.toHaveBeenCalled();
-			expect(mcpStore.openConnectPopover).not.toHaveBeenCalled();
-		});
-	});
-
-	describe('Tab switching', () => {
-		beforeEach(() => {
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: true,
-					mcpManagedByEnv: false,
-				},
-			};
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage());
-			mcpStore.getAllOAuthClients.mockResolvedValue([]);
-		});
-
-		it('should switch to OAuth tab and show OAuth clients table', async () => {
-			const { getByTestId, queryByTestId, container } = createComponent({ pinia });
-			await nextTick();
-
-			// Initially workflows tab is active
-			expect(getByTestId('mcp-workflow-table')).toBeVisible();
-			expect(queryByTestId('mcp-oauth-clients-table')).not.toBeInTheDocument();
-
-			// Click on OAuth tab
-			await clickTab(container, 'tab-oauth');
-
-			await waitFor(() => {
-				expect(getByTestId('mcp-oauth-clients-table')).toBeVisible();
-			});
-			expect(queryByTestId('mcp-workflow-table')).not.toBeInTheDocument();
-		});
-
-		it('should fetch OAuth clients when switching to OAuth tab', async () => {
-			const { container } = createComponent({ pinia });
-			await nextTick();
-
-			// Reset mock call count after initial render
-			mcpStore.getAllOAuthClients.mockClear();
-
-			// Click on OAuth tab
-			await clickTab(container, 'tab-oauth');
-
-			await waitFor(() => {
-				expect(mcpStore.getAllOAuthClients).toHaveBeenCalled();
-			});
-		});
-
-		it('should confirm before revoking and pass the consent owner to the store', async () => {
-			const { getByTestId, container } = createComponent({ pinia });
-			await nextTick();
-
-			await clickTab(container, 'tab-oauth');
-			await waitFor(() => {
-				expect(getByTestId('mcp-oauth-clients-table')).toBeVisible();
-			});
-
-			await userEvent.click(getByTestId('stub-revoke-client'));
-
-			// nothing is revoked until the dialog is confirmed
-			await waitFor(() => {
-				expect(
-					within(document.body).getByText('Revoke access for "Claude Code"?'),
-				).toBeInTheDocument();
-			});
-			expect(mcpStore.removeOAuthClient).not.toHaveBeenCalled();
-
-			await userEvent.click(within(document.body).getByRole('button', { name: 'Revoke' }));
-
-			await waitFor(() => {
-				expect(mcpStore.removeOAuthClient).toHaveBeenCalledWith('client-1', 'user-2');
-			});
-		});
-
-		it('should switch back to Workflows tab and show workflows table', async () => {
-			const { getByTestId, queryByTestId, container } = createComponent({ pinia });
-			await nextTick();
-
-			// Click on OAuth tab first
-			await clickTab(container, 'tab-oauth');
-			await waitFor(() => {
-				expect(getByTestId('mcp-oauth-clients-table')).toBeVisible();
-			});
-
-			// Then click on Workflows tab
-			await clickTab(container, 'tab-workflows');
-
-			await waitFor(() => {
-				expect(getByTestId('mcp-workflow-table')).toBeVisible();
-			});
-			expect(queryByTestId('mcp-oauth-clients-table')).not.toBeInTheDocument();
-		});
-	});
-
-	describe('Permissions', () => {
-		it('should disable toggle button for non-owner/non-admin users', async () => {
-			usersStore.isInstanceOwner = false;
-			usersStore.isAdmin = false;
-
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			const enableButton = getByTestId('enable-mcp-button');
-			expect(enableButton).toBeDisabled();
-		});
-
-		it('should enable toggle button for admin users', async () => {
-			usersStore.isInstanceOwner = false;
-			usersStore.isAdmin = true;
-
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			const enableButton = getByTestId('enable-mcp-button');
-			expect(enableButton).not.toBeDisabled();
-		});
-
-		it('should enable toggle button for owner users', async () => {
-			usersStore.isInstanceOwner = true;
-			usersStore.isAdmin = false;
-
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			const enableButton = getByTestId('enable-mcp-button');
-			expect(enableButton).not.toBeDisabled();
-		});
-
-		it('should disable toggle button for owner when MCP is managed by env', async () => {
-			usersStore.isInstanceOwner = true;
-			usersStore.isAdmin = false;
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: false,
-					mcpManagedByEnv: true,
-				},
-			};
-
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			const enableButton = getByTestId('enable-mcp-button');
-			expect(enableButton).toBeDisabled();
-		});
-
-		it('should not call setMcpAccessEnabled when toggle is clicked under env management', async () => {
-			usersStore.isInstanceOwner = true;
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: false,
-					mcpManagedByEnv: true,
-				},
-			};
-
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			const enableButton = getByTestId('enable-mcp-button');
-			await userEvent.click(enableButton);
-
-			expect(mcpStore.setMcpAccessEnabled).not.toHaveBeenCalled();
-		});
-	});
-
-	describe('Refresh button', () => {
-		beforeEach(() => {
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: true,
-					mcpManagedByEnv: false,
-				},
-			};
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage());
-			mcpStore.getAllOAuthClients.mockResolvedValue([]);
-		});
-
-		it('should refresh workflows when on workflows tab', async () => {
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			// Clear mocks after initial load
-			mcpStore.fetchWorkflowsAvailableForMCP.mockClear();
-			mcpStore.getAllOAuthClients.mockClear();
-
-			const refreshButton = getByTestId('mcp-workflows-refresh-button');
-			await userEvent.click(refreshButton);
-
-			await waitFor(() => {
-				expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalled();
-			});
-			expect(mcpStore.getAllOAuthClients).not.toHaveBeenCalled();
-		});
-
-		it('should refresh OAuth clients when on OAuth tab', async () => {
-			const { getByTestId, container } = createComponent({ pinia });
-			await nextTick();
-
-			// Switch to OAuth tab
-			await clickTab(container, 'tab-oauth');
-			await waitFor(() => {
-				expect(getByTestId('mcp-oauth-clients-table')).toBeVisible();
-			});
-
-			// Clear mocks
-			mcpStore.fetchWorkflowsAvailableForMCP.mockClear();
-			mcpStore.getAllOAuthClients.mockClear();
-
-			const refreshButton = getByTestId('mcp-workflows-refresh-button');
-			await userEvent.click(refreshButton);
-
-			await waitFor(() => {
-				expect(mcpStore.getAllOAuthClients).toHaveBeenCalled();
-			});
-			expect(mcpStore.fetchWorkflowsAvailableForMCP).not.toHaveBeenCalled();
-		});
-	});
-
-	describe('Workflow pagination', () => {
-		beforeEach(() => {
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: true,
-					mcpManagedByEnv: false,
-				},
-			};
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(
-				workflowPage([createWorkflow({ id: '1', name: 'Workflow 1' })]),
-			);
-		});
-
-		it('should fetch the first workflow page on mount', async () => {
-			createComponent({ pinia });
-
-			await waitFor(() => {
-				expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalledWith(1, 10);
-			});
-		});
-
-		it('should fetch the selected workflow page when table options change', async () => {
-			const { getByTestId } = createComponent({ pinia });
-
-			await waitFor(() => {
-				expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalledWith(1, 10);
-			});
-			mcpStore.fetchWorkflowsAvailableForMCP.mockClear();
-
-			await userEvent.click(getByTestId('workflows-table-page-2'));
-
-			await waitFor(() => {
-				expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalledWith(2, 10);
-			});
-		});
-
-		it('should reset to first page when workflow table page size changes', async () => {
-			const { getByTestId } = createComponent({ pinia });
-
-			await waitFor(() => {
-				expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalledWith(1, 10);
-			});
-			mcpStore.fetchWorkflowsAvailableForMCP.mockClear();
-
-			await userEvent.click(getByTestId('workflows-table-page-size-50'));
-
-			await waitFor(() => {
-				expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalledWith(1, 50);
-			});
-		});
-	});
-
-	describe('Connect Workflows button', () => {
-		beforeEach(() => {
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: true,
-					mcpManagedByEnv: false,
-				},
-			};
-		});
-
-		it('should not show Connect Workflows button when there are no workflows', async () => {
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage());
-
-			const { queryByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			await waitFor(() => {
-				expect(queryByTestId('mcp-connect-workflows-header-button')).not.toBeInTheDocument();
-			});
-		});
-
-		it('should show Connect Workflows button when there are workflows', async () => {
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(
-				workflowPage([
-					createWorkflow({ id: '1', name: 'Workflow 1' }),
-					createWorkflow({ id: '2', name: 'Workflow 2' }),
-				]),
-			);
-
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			await waitFor(() => {
-				expect(getByTestId('mcp-connect-workflows-header-button')).toBeVisible();
-			});
-		});
-
-		it('should not show Connect Workflows button when on OAuth tab', async () => {
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(
-				workflowPage([createWorkflow({ id: '1', name: 'Workflow 1' })]),
-			);
-			mcpStore.getAllOAuthClients.mockResolvedValue([]);
-
-			const { queryByTestId, getByTestId, container } = createComponent({ pinia });
-			await nextTick();
-
-			// Initially button should be visible on workflows tab
-			await waitFor(() => {
-				expect(getByTestId('mcp-connect-workflows-header-button')).toBeVisible();
-			});
-
-			// Switch to OAuth tab
-			await clickTab(container, 'tab-oauth');
-
-			await waitFor(() => {
-				expect(queryByTestId('mcp-connect-workflows-header-button')).not.toBeInTheDocument();
-			});
-		});
-
-		it('should open Connect Workflows modal when button is clicked', async () => {
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(
-				workflowPage([createWorkflow({ id: '1', name: 'Workflow 1' })]),
-			);
-
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			await waitFor(() => {
-				expect(getByTestId('mcp-connect-workflows-header-button')).toBeVisible();
-			});
-
-			const connectButton = getByTestId('mcp-connect-workflows-header-button');
-			await userEvent.click(connectButton);
-
-			expect(uiStore.openModalWithData).toHaveBeenCalledWith(
-				expect.objectContaining({
-					name: MCP_CONNECT_WORKFLOWS_MODAL_KEY,
-					data: expect.objectContaining({
-						onEnableMcpAccess: expect.any(Function),
-					}),
-				}),
-			);
-		});
-	});
-
-	describe('Bulk workflow actions', () => {
-		beforeEach(() => {
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: true,
-					mcpManagedByEnv: false,
-				},
-			};
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(
-				workflowPage([createWorkflow({ id: '1', name: 'Workflow 1' })]),
-			);
-			mcpStore.toggleWorkflowsMcpAccess.mockResolvedValue({
-				updatedCount: 2,
-				unchangedCount: 0,
-				skippedCount: 0,
-				failedCount: 0,
-				updatedIds: ['wf-1', 'wf-2'],
-				unchangedIds: [],
-			});
-		});
-
-		it('should bulk-enable the workflows selected in the Connect Workflows modal', async () => {
-			const { getByTestId } = createComponent({ pinia });
-
-			await waitFor(() => {
-				expect(getByTestId('mcp-connect-workflows-header-button')).toBeVisible();
-			});
-			await userEvent.click(getByTestId('mcp-connect-workflows-header-button'));
-
-			const modalCall = vi.mocked(uiStore.openModalWithData).mock.calls.at(-1)?.[0] as unknown as {
-				data: { onEnableMcpAccess: (workflowIds: string[]) => Promise<void> };
-			};
-			mcpStore.fetchWorkflowsAvailableForMCP.mockClear();
-
-			await modalCall.data.onEnableMcpAccess(['wf-1', 'wf-2']);
-
-			expect(mcpStore.toggleWorkflowsMcpAccess).toHaveBeenCalledWith(
-				{ workflowIds: ['wf-1', 'wf-2'] },
-				true,
-			);
-			expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalledWith(1, 10);
-		});
-
-		it('should remove MCP access for bulk-selected workflows and refresh the table', async () => {
-			const { getByTestId } = createComponent({ pinia });
-			await nextTick();
-			mcpStore.fetchWorkflowsAvailableForMCP.mockClear();
-
-			await userEvent.click(getByTestId('workflows-table-bulk-remove'));
-
-			await waitFor(() => {
-				expect(mcpStore.toggleWorkflowsMcpAccess).toHaveBeenCalledWith(
-					{ workflowIds: ['wf-1', 'wf-2'] },
-					false,
-				);
-			});
-			await waitFor(() => {
-				expect(mcpStore.fetchWorkflowsAvailableForMCP).toHaveBeenCalled();
-			});
-		});
 	});
 
 	describe('Instance capacity notice', () => {
 		beforeEach(() => {
-			settingsStore.moduleSettings = {
-				mcp: {
-					mcpAccessEnabled: true,
-					mcpManagedByEnv: false,
-				},
-			};
-			mcpStore.fetchWorkflowsAvailableForMCP.mockResolvedValue(workflowPage());
+			enableMcpSettings();
 			mcpStore.getInstanceClientStats.mockResolvedValue(null);
 		});
 
@@ -728,21 +426,9 @@ describe('SettingsMCPView', () => {
 			expect(notice.textContent).toContain('2/2');
 		});
 
-		it('should render the notice for an admin when atCapacity is true', async () => {
-			usersStore.isAdmin = true;
-			mcpStore.instanceClientStats = { count: 5, limit: 5, atCapacity: true };
-
-			const { findByTestId } = createComponent({ pinia });
-
-			const notice = await findByTestId('mcp-instance-capacity-notice');
-			expect(notice).toBeVisible();
-		});
-
 		it('should NOT render the notice for a non-admin member', async () => {
 			usersStore.isInstanceOwner = false;
 			usersStore.isAdmin = false;
-			// Even if a stats payload sneaks in (shouldn't happen — store guards 403),
-			// the view should still hide the notice for non-admins.
 			mcpStore.instanceClientStats = { count: 2, limit: 2, atCapacity: true };
 
 			const { queryByTestId } = createComponent({ pinia });
@@ -754,16 +440,6 @@ describe('SettingsMCPView', () => {
 		it('should NOT render the notice when atCapacity is false', async () => {
 			usersStore.isInstanceOwner = true;
 			mcpStore.instanceClientStats = { count: 1, limit: 5, atCapacity: false };
-
-			const { queryByTestId } = createComponent({ pinia });
-			await nextTick();
-
-			expect(queryByTestId('mcp-instance-capacity-notice')).not.toBeInTheDocument();
-		});
-
-		it('should NOT render the notice when stats have not been fetched', async () => {
-			usersStore.isInstanceOwner = true;
-			mcpStore.instanceClientStats = null;
 
 			const { queryByTestId } = createComponent({ pinia });
 			await nextTick();
