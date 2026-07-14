@@ -9,3 +9,12 @@ export function isWorkflowReviewsEnvFeatureFlagEnabled(): boolean {
 export function isWorkflowReviewsFeatureAvailable(isLicensed: boolean): boolean {
 	return isLicensed && isWorkflowReviewsEnvFeatureFlagEnabled();
 }
+
+/** Stored workflow preference; only enforced when instance workflow reviews are enabled. */
+export function getEffectiveWorkflowReviewRequired(
+	reviewsEnabled: boolean,
+	reviewRequired: boolean | undefined,
+): boolean {
+	if (!reviewsEnabled) return false;
+	return reviewRequired ?? false;
+}
