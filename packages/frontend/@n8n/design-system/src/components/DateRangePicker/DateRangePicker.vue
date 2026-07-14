@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import type { DateValue } from '@internationalized/date';
+import { reactiveOmit } from '@vueuse/core';
 import {
 	DateRangePickerCalendar,
 	DateRangePickerCell,
@@ -15,19 +17,50 @@ import {
 	DateRangePickerPrev,
 	DateRangePickerRoot,
 	DateRangePickerTrigger,
+	injectDateRangePickerRootContext,
 	useForwardPropsEmits,
+	type DateRange,
 } from 'reka-ui';
+import { computed, defineComponent, nextTick, provide, ref, shallowRef, toRef, watch } from 'vue';
 
 import N8nButton from '../N8nButton';
 import IconButton from '../N8nIconButton';
+import N8nDateRangePickerClearButton from './DateRangePickerClearButton.vue';
 import N8nDateRangePickerField from './DateRangePickerField.vue';
+import {
+	N8N_DATE_RANGE_PICKER_CONTEXT,
+	type DateRangePickerRekaRoot,
+	useDateRangePickerContext,
+} from './dateRangePicker.context';
+import N8nDateRangePickerTodayButton from './DateRangePickerTodayButton.vue';
+import {
+	createTodayRange,
+	formatMonthYearHeading,
+	isEmptyDateRange,
+	parseCalendarCellDate,
+	resolveDateSelection,
+	type DatePickerHourCycle,
+} from './datePicker.utils';
 import type { N8nDateRangePickerProps, N8nDateRangePickerRootEmits } from './index';
+
+/** Captures reka root context for the parent (must render under DateRangePickerRoot). */
+const DateRangePickerRekaBridge = defineComponent({
+	name: 'DateRangePickerRekaBridge',
+	setup() {
+		const { rekaRoot } = useDateRangePickerContext();
+		rekaRoot.value = injectDateRangePickerRootContext();
+		return () => null;
+	},
+});
 
 const props = withDefaults(defineProps<N8nDateRangePickerProps>(), {
 	weekStartsOn: 1,
 	weekdayFormat: 'short',
 	fixedWeeks: true,
 	hourCycle: 24,
+	hideInputs: false,
+	single: false,
+	showTime: false,
 });
 
 const emit = defineEmits<N8nDateRangePickerRootEmits>();
@@ -35,16 +68,285 @@ const emit = defineEmits<N8nDateRangePickerRootEmits>();
 defineSlots<{
 	presets?: {};
 	trigger?: {};
-	footer?: { close: () => void };
+	footer?: { apply: () => void; close: () => void };
 }>();
 
-const closePopover = () => emit('update:open', false);
+function copyRange(range?: DateRange | null): DateRange {
+	return {
+		start: range?.start?.copy(),
+		end: range?.end?.copy(),
+	};
+}
 
-const forwarded = useForwardPropsEmits(props, emit);
+function getCommittedRange(): DateRange {
+	if (props.modelValue !== undefined) {
+		return copyRange(props.modelValue);
+	}
+
+	return copyRange(uncontrolledValue.value);
+}
+
+/** Uncontrolled committed value (ignored when `modelValue` is provided). */
+const uncontrolledValue = shallowRef(copyRange(props.defaultValue));
+/** Working selection while the popover is open — not emitted until Apply. */
+const draftRange = shallowRef(getCommittedRange());
+const applyOnClose = ref(false);
+
+const closePopover = () => {
+	if (rekaRoot.value) {
+		rekaRoot.value.open.value = false;
+	} else {
+		emit('update:open', false);
+	}
+};
+
+/** Commit the draft and close. */
+function applyAndClose() {
+	applyOnClose.value = true;
+	closePopover();
+}
+
+/** Close without committing (outside click / Escape / footer close). */
+function dismissPopover() {
+	applyOnClose.value = false;
+	closePopover();
+}
+
+function onDraftUpdate(value: DateRange) {
+	draftRange.value = copyRange(value);
+}
+
+const forwarded = useForwardPropsEmits(
+	reactiveOmit(props, ['modelValue', 'defaultValue']),
+	(event, ...args) => {
+		if (event === 'update:modelValue') {
+			onDraftUpdate(args[0] as DateRange);
+			return;
+		}
+
+		emit(event, ...args);
+	},
+);
+const activeCalendarField = ref<'start' | 'end'>('end');
+const skipNextCellClick = ref(false);
+const blockedCellInteraction = ref(false);
+const rekaRoot = shallowRef<DateRangePickerRekaRoot | null>(null);
+const showInputs = computed(() => !props.hideInputs);
+const hourCycle = computed<DatePickerHourCycle>(() => (props.hourCycle === 12 ? 12 : 24));
+const effectiveGranularity = computed(() => {
+	if (props.showTime) return props.granularity ?? 'minute';
+	return props.granularity;
+});
+provide(N8N_DATE_RANGE_PICKER_CONTEXT, {
+	activeField: activeCalendarField,
+	single: toRef(props, 'single'),
+	showTime: toRef(props, 'showTime'),
+	hourCycle,
+	rekaRoot,
+});
+
+watch(
+	() => props.modelValue,
+	(value) => {
+		if (value === undefined) return;
+
+		const next = copyRange(value);
+		if (!rekaRoot.value?.open.value) {
+			draftRange.value = next;
+			return;
+		}
+
+		// Parent updated the value while open (e.g. presets) — keep the draft in sync.
+		draftRange.value = next;
+	},
+);
+
+watch(
+	() => rekaRoot.value?.open.value,
+	(isOpen, wasOpen) => {
+		const rootContext = rekaRoot.value;
+		if (!rootContext) return;
+
+		if (!isOpen) {
+			if (wasOpen !== true) return;
+
+			if (applyOnClose.value) {
+				const applied = copyRange(draftRange.value);
+				if (props.modelValue === undefined) {
+					uncontrolledValue.value = applied;
+				}
+				emit('update:modelValue', applied);
+				applyOnClose.value = false;
+			} else {
+				draftRange.value = getCommittedRange();
+			}
+
+			activeCalendarField.value = 'start';
+			return;
+		}
+
+		applyOnClose.value = false;
+		draftRange.value = getCommittedRange();
+
+		if (!isEmptyDateRange(draftRange.value)) {
+			const start = draftRange.value.start;
+			if (start) {
+				rootContext.onPlaceholderChange(start.copy());
+			}
+			activeCalendarField.value = props.single ? 'start' : 'end';
+			return;
+		}
+
+		const todayRange = createTodayRange({
+			granularity: rootContext.granularity.value,
+			referenceStart: draftRange.value.start,
+			minValue: rootContext.minValue.value,
+			maxValue: rootContext.maxValue.value,
+			isDateUnavailable: rootContext.isDateUnavailable,
+		});
+
+		if (!todayRange) return;
+
+		draftRange.value = {
+			start: todayRange.start.copy(),
+			end: todayRange.end.copy(),
+		};
+		rootContext.onPlaceholderChange(todayRange.start.copy());
+		activeCalendarField.value = props.single ? 'start' : 'end';
+	},
+);
+
+function blurFocusedCalendarCell() {
+	const active = document.activeElement;
+	if (active instanceof HTMLElement && active.closest('[data-reka-calendar-cell-trigger]')) {
+		active.blur();
+	}
+}
+
+function markPageNavigation() {
+	skipNextCellClick.value = true;
+	nextTick(() => {
+		blurFocusedCalendarCell();
+	});
+}
+
+function isCalendarCellTarget(event: Event): HTMLElement | null {
+	const target = (event.target as Element | null)?.closest('[data-reka-calendar-cell-trigger]');
+	if (!target || target.hasAttribute('data-disabled') || target.hasAttribute('data-unavailable')) {
+		return null;
+	}
+
+	return target as HTMLElement;
+}
+
+function isPlaceholderDayCell(target: HTMLElement): boolean {
+	const rootContext = rekaRoot.value;
+	if (!rootContext) return false;
+
+	const selectedDate = parseCalendarCellDate(target);
+	if (!selectedDate) return false;
+
+	return selectedDate.compare(rootContext.placeholder.value) === 0;
+}
+
+function shouldSkipPlaceholderCellInteraction(target: HTMLElement): boolean {
+	if (!skipNextCellClick.value) return false;
+
+	return isPlaceholderDayCell(target);
+}
+
+function blockCalendarCellEvent(event: Event) {
+	event.preventDefault();
+	event.stopImmediatePropagation();
+}
+
+function applySelection(selectedDate: DateValue) {
+	const rootContext = rekaRoot.value;
+	if (!rootContext) return;
+
+	const selection = resolveDateSelection({
+		selected: selectedDate,
+		range: rootContext.modelValue.value,
+		activeField: activeCalendarField.value,
+		single: props.single,
+		preserveTime: props.showTime,
+	});
+
+	rootContext.onDateChange(selection.range);
+	activeCalendarField.value = selection.nextActiveField;
+	// reka's modelValue watcher (flush: pre) resets placeholder → start; restore after it runs.
+	void nextTick(() => {
+		rootContext.onPlaceholderChange(selectedDate.copy());
+	});
+}
+
+function handleCalendarPointerDownCapture(event: PointerEvent) {
+	const target = isCalendarCellTarget(event);
+	if (!target || !shouldSkipPlaceholderCellInteraction(target)) return;
+
+	skipNextCellClick.value = false;
+	blockedCellInteraction.value = true;
+	blockCalendarCellEvent(event);
+}
+
+function handleCalendarClickCapture(event: MouseEvent) {
+	const target = isCalendarCellTarget(event);
+	if (!target) return;
+
+	if (blockedCellInteraction.value) {
+		blockedCellInteraction.value = false;
+		blockCalendarCellEvent(event);
+		return;
+	}
+
+	if (shouldSkipPlaceholderCellInteraction(target)) {
+		skipNextCellClick.value = false;
+		blockCalendarCellEvent(event);
+		return;
+	}
+
+	if (skipNextCellClick.value) {
+		skipNextCellClick.value = false;
+	}
+
+	const selectedDate = parseCalendarCellDate(target);
+	if (!selectedDate) return;
+
+	blockCalendarCellEvent(event);
+	applySelection(selectedDate);
+}
+
+function handleCalendarKeydownCapture(event: KeyboardEvent) {
+	if (event.key !== 'Enter' && event.key !== ' ') return;
+
+	const target = isCalendarCellTarget(event);
+	if (!target) return;
+
+	if (shouldSkipPlaceholderCellInteraction(target)) {
+		skipNextCellClick.value = false;
+		blockCalendarCellEvent(event);
+		return;
+	}
+
+	if (skipNextCellClick.value) {
+		skipNextCellClick.value = false;
+	}
+
+	const selectedDate = parseCalendarCellDate(target);
+	if (!selectedDate) return;
+
+	blockCalendarCellEvent(event);
+	applySelection(selectedDate);
+}
 </script>
 
 <template>
-	<DateRangePickerRoot v-bind="forwarded">
+	<DateRangePickerRoot
+		v-bind="forwarded"
+		:model-value="draftRange"
+		:granularity="effectiveGranularity"
+	>
+		<DateRangePickerRekaBridge />
 		<DateRangePickerTrigger as-child>
 			<slot name="trigger">
 				<IconButton variant="subtle" icon="calendar" aria-label="Open calendar" />
@@ -53,36 +355,61 @@ const forwarded = useForwardPropsEmits(props, emit);
 
 		<DateRangePickerContent align="start" :side-offset="5" :class="$style.PopoverContent">
 			<DateRangePickerCalendar v-slot="{ weekDays, grid }" :class="$style.Calendar">
-				<template v-if="!!$slots.presets">
-					<div :class="$style.Presets">
+				<div
+					:class="[$style.PopoverInner, showTime && $style.PopoverInnerWithTime]"
+					:data-active-field="activeCalendarField"
+				>
+					<div v-if="$slots.presets" :class="$style.Presets">
 						<slot name="presets" />
 					</div>
-				</template>
-				<div>
-					<div :class="$style.CalendarWrapper">
-						<DateRangePickerHeader :class="$style.CalendarHeader">
-							<DateRangePickerPrev as-child>
-								<IconButton icon="chevron-left" variant="subtle" />
-							</DateRangePickerPrev>
-							<DateRangePickerHeading :class="$style.CalendarHeading" />
-							<DateRangePickerNext as-child>
-								<IconButton icon="chevron-right" variant="subtle" />
-							</DateRangePickerNext>
-						</DateRangePickerHeader>
 
+					<div v-if="showInputs" :class="$style.DateFieldWrapper">
+						<N8nDateRangePickerField />
+					</div>
+
+					<DateRangePickerHeader :class="$style.CalendarHeader">
+						<DateRangePickerHeading :class="$style.CalendarHeading" v-slot="{ headingValue }">
+							{{
+								formatMonthYearHeading(
+									grid.map((month) => month.value),
+									props.locale,
+								) || headingValue
+							}}
+						</DateRangePickerHeading>
+						<div :class="$style.CalendarHeaderActions">
+							<N8nDateRangePickerTodayButton />
+							<div :class="$style.CalendarPageNavigation" @click.capture="markPageNavigation">
+								<DateRangePickerPrev as-child>
+									<IconButton icon="chevron-left" variant="ghost" size="small" icon-size="large" />
+								</DateRangePickerPrev>
+								<DateRangePickerNext as-child>
+									<IconButton icon="chevron-right" variant="ghost" size="small" icon-size="large" />
+								</DateRangePickerNext>
+							</div>
+						</div>
+					</DateRangePickerHeader>
+
+					<div
+						@pointerdown.prevent
+						@pointerdown.capture="handleCalendarPointerDownCapture"
+						@click.capture="handleCalendarClickCapture"
+						@keydown.capture="handleCalendarKeydownCapture"
+					>
 						<DateRangePickerGrid
 							v-for="month in grid"
 							:key="month.value.toString()"
 							:class="$style.CalendarGrid"
 						>
 							<DateRangePickerGridHead>
-								<DateRangePickerGridRow :class="$style.CalendarGridRow">
+								<DateRangePickerGridRow
+									:class="[$style.CalendarGridRow, $style.CalendarGridHeadRow]"
+								>
 									<DateRangePickerHeadCell
 										v-for="day in weekDays"
 										:key="day"
 										:class="$style.CalendarHeadCell"
 									>
-										{{ day }}
+										{{ day.slice(0, 2) }}
 									</DateRangePickerHeadCell>
 								</DateRangePickerGridRow>
 							</DateRangePickerGridHead>
@@ -109,18 +436,16 @@ const forwarded = useForwardPropsEmits(props, emit);
 						</DateRangePickerGrid>
 					</div>
 
-					<div v-if="!hideInputs" :class="$style.DateFieldWrapper">
-						<N8nDateRangePickerField :class="$style.DateField"></N8nDateRangePickerField>
-						<div :class="$style.DateFieldError">Outside of allowed range</div>
-
-						<slot name="footer" :close="closePopover">
+					<div v-if="showInputs" :class="$style.FooterWrapper">
+						<slot name="footer" :apply="applyAndClose" :close="dismissPopover">
 							<N8nButton
 								variant="subtle"
+								size="small"
 								label="Apply"
-								class="mt-2xs"
-								:class="$style.ApplyButton"
-								@click="closePopover"
+								:class="$style.FooterButton"
+								@click="applyAndClose"
 							/>
+							<N8nDateRangePickerClearButton :class="$style.FooterButton" />
 						</slot>
 					</div>
 				</div>
@@ -131,29 +456,20 @@ const forwarded = useForwardPropsEmits(props, emit);
 
 <style lang="css" module>
 .DateFieldWrapper {
-	border-top: 1px solid var(--color--foreground);
-	padding: 12px;
-}
-
-.DateField[data-invalid] + .DateFieldError {
-	display: block;
-}
-
-.DateFieldError {
-	color: var(--color--danger);
-	font-size: var(--font-size--sm);
-	line-height: var(--line-height--xl);
-	margin-top: 5px;
-	display: none;
-}
-
-.ApplyButton {
 	width: 100%;
 }
 
-.DateFieldSegment:focus {
-	outline: 2px solid rgba(67, 142, 255, 1);
-	border-radius: 0.25rem;
+.FooterWrapper {
+	width: 100%;
+	padding-top: var(--spacing--2xs);
+	margin-top: var(--spacing--2xs);
+	display: flex;
+	flex-direction: column;
+	gap: var(--spacing--2xs);
+}
+
+.FooterButton {
+	width: 100%;
 }
 
 .Calendar {
@@ -164,14 +480,22 @@ const forwarded = useForwardPropsEmits(props, emit);
 	display: flex;
 	justify-content: space-between;
 	align-items: center;
+	gap: var(--spacing--2xs);
 }
 
-.CalendarWrapper {
-	padding: 12px;
+.CalendarHeading {
+	font-weight: var(--font-weight--medium);
+	font-size: var(--font-size--sm);
+}
+
+.CalendarHeaderActions {
+	display: flex;
+	align-items: center;
+	gap: var(--spacing--4xs);
+	flex-shrink: 0;
 }
 
 .CalendarGrid {
-	margin-top: 0.25rem;
 	width: 100%;
 	user-select: none;
 	border-collapse: collapse;
@@ -179,121 +503,169 @@ const forwarded = useForwardPropsEmits(props, emit);
 
 .CalendarGridRow {
 	display: grid;
-	margin-bottom: 0.25rem;
-	grid-template-columns: repeat(7, minmax(0, 1fr));
-	width: 100%;
+	margin-bottom: var(--spacing--4xs);
+	grid-template-columns: repeat(7, var(--date-range-picker--cell-size));
+	width: fit-content;
+}
+
+.CalendarGridHeadRow {
+	margin-bottom: 0;
 }
 
 .CalendarHeadCell {
-	font-size: 0.75rem;
-	line-height: 1rem;
-	color: var(--color--text--tint-1);
-	font-weight: 400;
+	display: flex;
+	width: var(--date-range-picker--cell-size);
+	height: var(--spacing--lg);
+	align-items: center;
+	justify-content: center;
+	font-size: var(--font-size--2xs);
+	line-height: var(--line-height--sm);
+	color: var(--text-color--subtler);
+	font-weight: var(--font-weight--regular);
 }
 
 .CalendarCell {
 	position: relative;
-	font-size: 0.875rem;
-	line-height: 1.25rem;
+	width: var(--date-range-picker--cell-size);
+	height: var(--date-range-picker--cell-size);
 	text-align: center;
 }
 
 .CalendarCellTrigger {
 	display: flex;
+	box-sizing: border-box;
+	width: 100%;
+	height: 100%;
 	position: relative;
-	padding: 0.5rem;
+	z-index: 1;
+	padding: 0;
 	justify-content: center;
 	align-items: center;
-	border-width: 1px;
-	border-color: transparent;
-	outline-style: none;
-	font-size: 0.875rem;
-	line-height: 1.25rem;
-	font-weight: 400;
+	border: none;
+	outline: none;
+	font-weight: var(--font-weight--regular);
 	white-space: nowrap;
 	background-color: transparent;
 	cursor: pointer;
-	font-size: var(--font-size--sm);
+	font-size: var(--font-size--xs);
 	font-style: normal;
-	font-weight: 400;
 	line-height: normal;
-	color: var(--color--text);
-	border-radius: 4px;
+	color: var(--text-color);
+	border-radius: var(--radius--2xs);
 }
 
 .CalendarCellTrigger[data-outside-view] {
-	opacity: 0.5;
+	color: var(--text-color--subtler);
 }
 
 .CalendarCellTrigger:hover:not([data-disabled]):not([data-selection-start='true']):not(
 		[data-selection-end='true']
-	) {
-	background-color: var(--color--foreground--tint-1);
+	):not([data-selected='true']):not([data-today]) {
+	background-color: var(--background--hover);
 }
 
 .CalendarCellTrigger[data-disabled] {
 	cursor: not-allowed;
-	color: var(--color--text--tint-1);
-}
-
-.CalendarCellTrigger:focus {
-	outline: 2px solid rgba(67, 142, 255, 1);
-	z-index: 1;
+	color: var(--text-color--subtler);
 }
 
 .CalendarCellTrigger[data-unavailable] {
-	color: rgba(0, 0, 0, 0.3);
+	color: light-dark(var(--color--black-alpha-300), var(--color--white-alpha-300));
 	text-decoration: line-through;
 }
 
-.CalendarCellTrigger[data-highlighted],
-.CalendarCellTrigger[data-selected] {
-	background: var(--color--foreground--tint-1);
+.CalendarCell:has([data-selected='true'])::before {
+	content: '';
+	position: absolute;
+	inset: 0;
+	z-index: 0;
+	background: var(--background--hover);
 	border-radius: 0;
 }
 
-.CalendarCellTrigger[data-selection-start='true'],
-.CalendarCellTrigger[data-highlighted-start='true'] {
-	border-top-left-radius: 4px;
-	border-bottom-left-radius: 4px;
+/* Round the first selected cell in each row segment. */
+.CalendarCell:has([data-selected='true']):not(
+		.CalendarCell:has([data-selected='true']) + .CalendarCell:has([data-selected='true'])
+	)::before {
+	border-top-left-radius: var(--radius--2xs);
+	border-bottom-left-radius: var(--radius--2xs);
 }
 
-.CalendarCellTrigger[data-selection-end='true'],
-.CalendarCellTrigger[data-highlighted-end='true'] {
-	border-top-right-radius: 4px;
-	border-bottom-right-radius: 4px;
+/* Round the last selected cell in each row segment. */
+.CalendarCell:has([data-selected='true']):not(
+		:has(+ .CalendarCell [data-selected='true'])
+	)::before {
+	border-top-right-radius: var(--radius--2xs);
+	border-bottom-right-radius: var(--radius--2xs);
 }
 
 .CalendarCellTrigger[data-selection-start='true'],
 .CalendarCellTrigger[data-selection-end='true'] {
-	background: var(--color--primary);
-	color: #fff;
+	background-color: var(--color--purple-500);
+	color: var(--color--neutral-white);
+	box-shadow: none;
+	border-radius: var(--radius--2xs);
 }
 
-.CalendarCellTrigger[data-today]::before {
-	content: '';
-	position: absolute;
-	top: 5px;
-	left: 5px;
-	width: 0.25rem;
-	height: 0.25rem;
-	border-radius: 9999px;
-	background-color: var(--color--primary);
+.PopoverInner[data-active-field='start'] .CalendarCellTrigger[data-selection-start='true'] {
+	background-color: var(--color--purple-600);
+}
+
+.PopoverInner[data-active-field='end'] .CalendarCellTrigger[data-selection-end='true'] {
+	background-color: var(--color--purple-600);
+}
+
+.CalendarCellTrigger[data-today]:not([data-selection-start='true']):not(
+		[data-selection-end='true']
+	):not([data-selected='true']) {
+	background-color: var(--color--danger);
+	color: var(--color--neutral-white);
+	border-radius: var(--radius--full);
+	box-shadow: none;
+}
+
+/* reka-ui marks the month placeholder with data-focused — not a selection. */
+.CalendarCellTrigger[data-focused]:not(:focus-visible):not([data-selection-start='true']):not(
+		[data-selection-end='true']
+	):not([data-selected='true']):not([data-today]) {
+	background-color: transparent;
+	box-shadow: none;
+}
+
+/* Keyboard-only focus — avoid styling the placeholder day after month navigation. */
+.CalendarCellTrigger:focus-visible:not([data-selection-start='true']):not(
+		[data-selection-end='true']
+	):not([data-selected='true']):not([data-today]) {
+	background-color: var(--background--hover);
+	box-shadow: none;
+}
+
+.CalendarPageNavigation {
+	display: contents;
 }
 
 .PopoverContent {
-	border-radius: 4px;
+	--date-range-picker--cell-size: var(--spacing--xl);
+	border-radius: var(--radius--2xs);
+	padding: var(--spacing--xs);
 	border: var(--border);
-	background: var(--color--foreground--tint-2);
-	box-shadow: 0 6px 16px 0 rgba(68, 28, 23, 0.06);
-	animation-duration: 400ms;
-	animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+	background: var(--background--surface);
+	box-shadow: var(--shadow--sm);
+	animation-duration: var(--duration--base);
+	animation-timing-function: var(--easing--ease-out);
 	will-change: transform, opacity;
+	width: fit-content;
 	z-index: 9999;
 }
-.PopoverContent:focus {
-	box-shadow: var(--shadow);
+
+.PopoverInner {
+	width: calc(7 * var(--date-range-picker--cell-size));
 }
+
+.PopoverInnerWithTime {
+	width: max(calc(7 * var(--date-range-picker--cell-size)), 18rem);
+}
+
 .PopoverContent[data-state='open'][data-side='top'] {
 	animation-name: slideDownAndFade;
 }
@@ -310,15 +682,15 @@ const forwarded = useForwardPropsEmits(props, emit);
 .Presets {
 	display: flex;
 	flex-direction: column;
-	gap: 4px;
-	padding: 12px;
+	gap: var(--spacing--4xs);
+	padding: var(--spacing--xs);
 	border-right: var(--border);
 }
 
 @keyframes slideUpAndFade {
 	from {
 		opacity: 0;
-		transform: translateY(2px);
+		transform: translateY(var(--spacing--5xs));
 	}
 	to {
 		opacity: 1;
@@ -329,7 +701,7 @@ const forwarded = useForwardPropsEmits(props, emit);
 @keyframes slideRightAndFade {
 	from {
 		opacity: 0;
-		transform: translateX(-2px);
+		transform: translateX(calc(-1 * var(--spacing--5xs)));
 	}
 	to {
 		opacity: 1;
@@ -340,7 +712,7 @@ const forwarded = useForwardPropsEmits(props, emit);
 @keyframes slideDownAndFade {
 	from {
 		opacity: 0;
-		transform: translateY(-2px);
+		transform: translateY(calc(-1 * var(--spacing--5xs)));
 	}
 	to {
 		opacity: 1;
@@ -351,7 +723,7 @@ const forwarded = useForwardPropsEmits(props, emit);
 @keyframes slideLeftAndFade {
 	from {
 		opacity: 0;
-		transform: translateX(2px);
+		transform: translateX(var(--spacing--5xs));
 	}
 	to {
 		opacity: 1;
