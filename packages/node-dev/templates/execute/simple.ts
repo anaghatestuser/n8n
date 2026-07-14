@@ -12,9 +12,9 @@ export class ClassNameReplace implements INodeType {
 		group: ['transform'],
 		version: 1,
 		description: 'NodeDescriptionReplace',
+		iconColor: 'crimson',
 		defaults: {
 			name: 'DisplayNameReplace',
-			color: '#772244',
 		},
 		inputs: ['main'],
 		outputs: ['main'],

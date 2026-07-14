@@ -7,9 +7,9 @@ export class ClassNameReplace implements INodeType {
 		group: ['trigger'],
 		version: 1,
 		description: 'NodeDescriptionReplace',
+		iconColor: 'lime',
 		defaults: {
 			name: 'DisplayNameReplace',
-			color: '#00FF00',
 		},
 		inputs: [],
 		outputs: ['main'],
