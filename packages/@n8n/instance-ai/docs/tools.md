@@ -673,6 +673,50 @@ sandbox) to consult these before planning or building non-trivial workflows.
 
 ---
 
+## Agent Builder Tool
+
+### `build-agent` *(orchestration tool — requires the `agents` backend module)*
+
+Delegates agent building to the agents-module builder chat
+(`AgentsBuilderService`) running as an embedded sub-agent: one conversational
+turn per call. Registered in `createOrchestrationTools` only when the host
+provides `builderDelegate` (agents module active). The builder's own prompt
+and tools drive the build, including its interactive tools (`ask_questions`,
+`ask_credential`, `ask_embedding_credential`, `configure_channel`) — the
+sub-agent session no longer excludes them. Builder session state is keyed to
+instance-AI-scoped threads (`ia-builder:<threadId>:<agentId>`) and never
+appears in the agents-module builder UI.
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `message` | string | yes | Instruction or user message to forward to the builder — the builder cannot see this chat, so include every requirement, decision, and answer already gathered, not just the latest message |
+| `name` | string | no | Name for a NEW agent (first call only) |
+| `agentId` | string | no | Existing agent id to edit (first call only) |
+| `workflowContext` | array | no | `{ id, name, description? }` refs to session-built workflows the builder may attach as tools |
+
+**Returns**: `{ ok: true, builderReply, configUpdated }` on success, or
+`{ ok: false, error, configUpdated? }` on failure. `configUpdated` is optional:
+it's included (reporting mutations from passes that already ran) once a
+builder turn has actually been dispatched — mid-turn failures and resume
+failures that still carry a prior checkpoint ref — but omitted for
+precondition failures before any turn starts (agents module not configured,
+missing `name`/`agentId`, no project context to bind `agentId`, or a resume
+whose suspend payload has no checkpoint ref to carry).
+
+**Interactive questions:** when the builder suspends on one of its interactive
+tools (batched questions, a credential picker, or channel setup), this tool
+cascades the suspension through its own suspend/resume so it renders as a
+chat card directly in the assistant conversation — no manual relaying, and the
+suspension survives a process restart. On resume, the tool re-derives the
+target agent and the builder's open suspension from persistence and verifies
+they match the suspension it originally cascaded before routing the answer
+back; a stale or superseded suspension fails the call instead of silently
+resuming the wrong one.
+
+**Targeting:** the first call must pass `name` (new agent) or `agentId`
+(existing agent); the binding is then persisted to thread metadata so
+follow-up calls keep editing the same agent without repeating `name`/`agentId`.
+
 ## Other Domain Tools
 
 | Tool | Description |
