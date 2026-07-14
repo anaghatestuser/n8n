@@ -1,6 +1,8 @@
 import { MCP_INSTANCE_SCOPES } from '@n8n/api-types';
+import { GlobalConfig } from '@n8n/config';
 import { Service } from '@n8n/di';
 
+import { BUILDER_TOOLS, TOOLS_BY_SCOPE } from './mcp-scopes';
 import { McpConfig } from './mcp.config';
 import { McpSettingsService } from './mcp.settings.service';
 import type { ProtectedResource } from '@/services/protected-resource.registry';
@@ -46,8 +48,28 @@ export class McpProtectedResource implements ProtectedResource {
 	constructor(
 		private readonly urlService: UrlService,
 		private readonly mcpSettingsService: McpSettingsService,
+		private readonly globalConfig: GlobalConfig,
 		private readonly mcpConfig: McpConfig,
 	) {}
+
+	/**
+	 * Filtered to the tools this instance actually exposes, so the consent
+	 * screen never advertises tools a grant cannot deliver.
+	 */
+	getScopeTools(): Record<string, string[]> {
+		const builderEnabled = this.globalConfig.endpoints.mcpBuilderEnabled;
+		const tagsDisabled = this.globalConfig.tags.disabled;
+
+		return Object.fromEntries(
+			Object.entries(TOOLS_BY_SCOPE).map(([scope, tools]) => [
+				scope,
+				tools.filter(
+					(tool) =>
+						(builderEnabled || !BUILDER_TOOLS.has(tool)) && (!tagsDisabled || tool !== 'list_tags'),
+				),
+			]),
+		);
+	}
 
 	getResourceUrl(): string {
 		// A dedicated MCP base URL (split-hostname deployments) takes precedence

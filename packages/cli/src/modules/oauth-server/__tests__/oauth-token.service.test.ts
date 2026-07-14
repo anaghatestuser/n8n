@@ -15,6 +15,7 @@ import { RefreshTokenRepository } from '../database/repositories/oauth-refresh-t
 import { UserConsentRepository } from '../database/repositories/oauth-user-consent.repository';
 import { OAuthTokenService } from '../oauth-token.service';
 import { McpProtectedResource } from '@/modules/mcp/mcp-protected-resource';
+import type { GlobalConfig } from '@n8n/config';
 import type { McpConfig } from '@/modules/mcp/mcp.config';
 import type { McpSettingsService } from '@/modules/mcp/mcp.settings.service';
 import { ProtectedResourceRegistry } from '@/services/protected-resource.registry';
@@ -814,6 +815,7 @@ describe('OAuthTokenService', () => {
 			const mcpResource = new McpProtectedResource(
 				urlService,
 				mock<McpSettingsService>(),
+				mock<GlobalConfig>(),
 				mcpConfig,
 			);
 

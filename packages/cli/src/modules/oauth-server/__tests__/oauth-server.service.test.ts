@@ -1135,6 +1135,7 @@ describe('OAuthServerService', () => {
 			const mcpResource = new McpProtectedResource(
 				urlService,
 				mock<McpSettingsService>(),
+				mock<GlobalConfig>(),
 				mcpConfig,
 			);
 			expect(mcpResource.getResourceUrl()).toBe('https://n8n-mcp.example.com/mcp-server/http');
