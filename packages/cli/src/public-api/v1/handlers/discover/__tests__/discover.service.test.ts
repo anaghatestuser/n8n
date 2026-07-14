@@ -36,7 +36,7 @@ let buildDiscoverResponse: typeof import('../discover.service').buildDiscoverRes
 let _resetCache: typeof import('../discover.service')._resetCache;
 
 beforeAll(async () => {
-	({ buildDiscoverResponse, _resetCache } = await import('../discover.service'));
+	({ buildDiscoverResponse, _resetCache } = await import('../discover.service.js'));
 	// Warm the registry once. The first call cold-loads and transforms all
 	// handler modules (and their transitive graph) through Vite, which can
 	// approach the default 5s test timeout. Paying it here in the hook keeps

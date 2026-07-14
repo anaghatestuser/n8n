@@ -82,6 +82,7 @@ import type { McpAppsTelemetryVariant, McpClientInfo } from './mcp.types';
 import { createPrepareTestPinDataTool } from './tools/prepare-workflow-pin-data.tool';
 import { createTestWorkflowTool } from './tools/test-workflow.tool';
 import { ExecutionService } from '@/executions/execution.service';
+import { lazyImport } from '@n8n/utils/dist/lazy-import';
 
 /**
  * Pending MCP execution response, used for queue mode support.
@@ -203,7 +204,10 @@ export class McpService {
 	}
 
 	async getServer(user: User, mcpAppsEnabled: boolean, clientInfo?: McpClientInfo) {
-		const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+		const { McpServer } = await lazyImport<
+			typeof import('@modelcontextprotocol/sdk/server/mcp.js')
+		>(async () => await import('@modelcontextprotocol/sdk/server/mcp.js'));
+
 		const builderEnabled = this.globalConfig.endpoints.mcpBuilderEnabled;
 		const server = new McpServer(
 			{

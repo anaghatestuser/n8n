@@ -45,6 +45,7 @@ import {
 	validateLdapConfigurationSchema,
 	getUserByLdapId,
 } from './helpers.ee';
+import { lazyImport } from '@n8n/utils/dist/lazy-import';
 
 @AuthHandler()
 export class LdapService implements IPasswordAuthHandler<User> {
@@ -184,7 +185,7 @@ export class LdapService implements IPasswordAuthHandler<User> {
 		}
 		if (this.client === undefined) {
 			if (!this.ldapts) {
-				this.ldapts = await import('ldapts');
+				this.ldapts = await lazyImport(async () => await import('ldapts'));
 			}
 
 			const url = formatUrl(
