@@ -56,6 +56,7 @@ export interface ExportPackageRequest {
 	workflowIds?: string[];
 	folderIds?: string[];
 	projectIds?: string[];
+	includeVariableValues?: boolean;
 }
 
 export type ImportPackageRequest = {
@@ -129,6 +130,7 @@ export type ExportPackageEventCounts = {
 	folders: number;
 	credentials: number;
 	dataTables: number;
+	variables: number;
 };
 
 export interface ImportedWorkflowSummary {

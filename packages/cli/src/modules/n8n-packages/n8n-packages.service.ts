@@ -13,6 +13,7 @@ import { DataTableExporter } from './entities/data-table/data-table.exporter';
 import { FolderExporter } from './entities/folder/folder.exporter';
 import { ProjectExporter } from './entities/project/project.exporter';
 import { mergeRequirements } from './entities/requirements.types';
+import { VariableExporter } from './entities/variable/variable.exporter';
 import { PackageWorkflowRequirementValidator } from './entities/workflow/package-workflow-requirement.validator';
 import { WorkflowExporter } from './entities/workflow/workflow.exporter';
 import { TarPackageReader } from './io/tar/tar-package-reader';
@@ -39,6 +40,7 @@ export class N8nPackagesService {
 		private readonly folderExporter: FolderExporter,
 		private readonly credentialExporter: CredentialExporter,
 		private readonly dataTableExporter: DataTableExporter,
+		private readonly variableExporter: VariableExporter,
 		private readonly instanceSettings: InstanceSettings,
 		private readonly packageParser: N8nPackageParser,
 		private readonly packageImportConfig: PackageImportConfig,
@@ -124,9 +126,18 @@ export class N8nPackagesService {
 			projectTargetsById: projectExportResult?.projectTargetsById,
 		});
 
+		const variableExportResult = await this.variableExporter.export({
+			user: request.user,
+			requirements: requirements.variables,
+			writer,
+			includeVariableValues: request.includeVariableValues ?? true,
+			projectTargetsById: projectExportResult?.projectTargetsById,
+		});
+
 		const manifestRequirements = this.buildManifestRequirements(
 			credentialExportResult.requirements,
 			dataTableExportResult.requirements,
+			variableExportResult.requirements,
 		);
 
 		const manifest = packageManifestSchema.parse({
@@ -136,6 +147,9 @@ export class N8nPackagesService {
 			sourceId: this.instanceSettings.instanceId,
 			...(credentialExportResult.entries.length > 0
 				? { credentials: credentialExportResult.entries }
+				: {}),
+			...(variableExportResult.entries.length > 0
+				? { variables: variableExportResult.entries }
 				: {}),
 			...(manifestRequirements ? { requirements: manifestRequirements } : {}),
 			...(allWorkflowsInPackage.length > 0 ? { workflows: allWorkflowsInPackage } : {}),
@@ -163,6 +177,7 @@ export class N8nPackagesService {
 				folders: allFolders.length,
 				credentials: credentialExportResult.entries.length,
 				dataTables: dataTableExportResult.entries.length,
+				variables: variableExportResult.entries.length,
 			},
 		});
 
@@ -186,10 +201,12 @@ export class N8nPackagesService {
 	private buildManifestRequirements(
 		credentials: PackageRequirements['credentials'],
 		dataTables: PackageRequirements['dataTables'],
+		variables: PackageRequirements['variables'],
 	): PackageRequirements | undefined {
 		const requirements: PackageRequirements = {
 			...(credentials?.length ? { credentials } : {}),
 			...(dataTables?.length ? { dataTables } : {}),
+			...(variables?.length ? { variables } : {}),
 		};
 		return Object.keys(requirements).length > 0 ? requirements : undefined;
 	}

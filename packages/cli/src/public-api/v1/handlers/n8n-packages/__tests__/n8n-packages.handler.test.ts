@@ -44,7 +44,12 @@ describe('n8n-packages handler', () => {
 	let mockEventService: Mocked<EventService>;
 
 	function makeRequest(
-		body: { workflowIds?: string[]; folderIds?: string[]; projectIds?: string[] },
+		body: {
+			workflowIds?: string[];
+			folderIds?: string[];
+			projectIds?: string[];
+			includeVariableValues?: boolean;
+		},
 		apiKeyScopes?: string[],
 	) {
 		return {
@@ -217,10 +222,45 @@ describe('n8n-packages handler', () => {
 			expect(mockService.exportPackage).not.toHaveBeenCalled();
 		});
 
+		it('throws ForbiddenError when bundling variable values without variable:list scope', async () => {
+			const caught = await run(
+				makeRequest({ workflowIds: ['wf-1'] }, ['workflow:export']),
+				makeResponse(),
+			);
+
+			expect(caught).toBeInstanceOf(ForbiddenError);
+			expect(mockService.exportPackage).not.toHaveBeenCalled();
+		});
+
+		it('allows value-less export without variable:list scope', async () => {
+			const stream = new PassThrough();
+			mockService.exportPackage.mockResolvedValue(stream);
+			const res = makeResponse();
+
+			const resultPromise = run(
+				makeRequest({ workflowIds: ['wf-1'], includeVariableValues: false }, ['workflow:export']),
+				res,
+			);
+			stream.end(Buffer.from('package-bytes'));
+			const caught = await resultPromise;
+
+			expect(caught).toBeUndefined();
+			expect(mockService.exportPackage).toHaveBeenCalledWith({
+				user: { id: 'user-1' },
+				workflowIds: ['wf-1'],
+				folderIds: [],
+				projectIds: [],
+				includeVariableValues: false,
+			});
+		});
+
 		it('emits n8n-package-export-failed with reason=entity-not-found when the service rejects with NotFoundError', async () => {
 			mockService.exportPackage.mockRejectedValue(new NotFoundError('not found'));
 
-			await run(makeRequest({ workflowIds: ['wf-1'] }, ['workflow:export']), makeResponse());
+			await run(
+				makeRequest({ workflowIds: ['wf-1'] }, ['workflow:export', 'variable:list']),
+				makeResponse(),
+			);
 
 			expect(emittedEvent('n8n-package-export-failed')).toEqual({
 				user: { id: 'user-1' },
@@ -232,7 +272,10 @@ describe('n8n-packages handler', () => {
 		it('emits n8n-package-export-failed with reason=blocked when the service rejects a blocked export', async () => {
 			mockService.exportPackage.mockRejectedValue(new PackageExportBlockedError('Export blocked'));
 
-			await run(makeRequest({ workflowIds: ['wf-1'] }, ['workflow:export']), makeResponse());
+			await run(
+				makeRequest({ workflowIds: ['wf-1'] }, ['workflow:export', 'variable:list']),
+				makeResponse(),
+			);
 
 			expect(emittedEvent('n8n-package-export-failed')).toEqual({
 				user: { id: 'user-1' },
@@ -256,7 +299,7 @@ describe('n8n-packages handler', () => {
 				mockService.exportPackage.mockRejectedValue(thrownError);
 
 				const caught = await run(
-					makeRequest({ workflowIds: ['wf-1'] }, ['workflow:export']),
+					makeRequest({ workflowIds: ['wf-1'] }, ['workflow:export', 'variable:list']),
 					makeResponse(),
 				);
 
@@ -274,7 +317,7 @@ describe('n8n-packages handler', () => {
 			const res = makeResponse();
 
 			const resultPromise = run(
-				makeRequest({ workflowIds: ['wf-1', 'wf-2'] }, ['workflow:export']),
+				makeRequest({ workflowIds: ['wf-1', 'wf-2'] }, ['workflow:export', 'variable:list']),
 				res,
 			);
 			stream.end(Buffer.from('package-bytes'));
@@ -286,6 +329,7 @@ describe('n8n-packages handler', () => {
 				workflowIds: ['wf-1', 'wf-2'],
 				folderIds: [],
 				projectIds: [],
+				includeVariableValues: true,
 			});
 			expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'application/gzip');
 			expect(res.setHeader).toHaveBeenCalledWith(
@@ -301,7 +345,7 @@ describe('n8n-packages handler', () => {
 			const res = makeResponse();
 
 			const resultPromise = run(
-				makeRequest({ projectIds: ['project-1'] }, ['project:export']),
+				makeRequest({ projectIds: ['project-1'] }, ['project:export', 'variable:list']),
 				res,
 			);
 			stream.end(Buffer.from('package-bytes'));
@@ -313,6 +357,7 @@ describe('n8n-packages handler', () => {
 				workflowIds: [],
 				folderIds: [],
 				projectIds: ['project-1'],
+				includeVariableValues: true,
 			});
 		});
 
@@ -321,7 +366,10 @@ describe('n8n-packages handler', () => {
 			mockService.exportPackage.mockResolvedValue(stream);
 			const res = makeResponse();
 
-			const resultPromise = run(makeRequest({ folderIds: ['fld-1'] }, ['workflow:export']), res);
+			const resultPromise = run(
+				makeRequest({ folderIds: ['fld-1'] }, ['workflow:export', 'variable:list']),
+				res,
+			);
 			stream.end(Buffer.from('package-bytes'));
 			const caught = await resultPromise;
 
@@ -331,6 +379,29 @@ describe('n8n-packages handler', () => {
 				workflowIds: [],
 				folderIds: ['fld-1'],
 				projectIds: [],
+				includeVariableValues: true,
+			});
+		});
+
+		it('forwards includeVariableValues=false to the service', async () => {
+			const stream = new PassThrough();
+			mockService.exportPackage.mockResolvedValue(stream);
+			const res = makeResponse();
+
+			const resultPromise = run(
+				makeRequest({ workflowIds: ['wf-1'], includeVariableValues: false }, ['workflow:export']),
+				res,
+			);
+			stream.end(Buffer.from('package-bytes'));
+			const caught = await resultPromise;
+
+			expect(caught).toBeUndefined();
+			expect(mockService.exportPackage).toHaveBeenCalledWith({
+				user: { id: 'user-1' },
+				workflowIds: ['wf-1'],
+				folderIds: [],
+				projectIds: [],
+				includeVariableValues: false,
 			});
 		});
 	});
